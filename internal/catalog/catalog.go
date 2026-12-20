@@ -175,6 +175,16 @@ func (s *scanner) add(path string) error {
 	return nil
 }
 
+// Name reads a skill identity using the same frontmatter checks as Scan.
+func Name(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	name, _, err := frontmatter(data)
+	return name, err
+}
+
 func frontmatter(data []byte) (string, string, error) {
 	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	line, rest, _ := bytes.Cut(data, []byte("\n"))

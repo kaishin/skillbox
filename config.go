@@ -87,12 +87,15 @@ func openBox(home string) (*box, error) {
 // individual config files back to a checkout. Rename inside that checkout.
 func save(path string, data []byte) error {
 	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() && filepath.Base(path) != "pins.toml" {
+		if !info.Mode().IsRegular() && filepath.Base(path) != "pins.toml" && filepath.Base(path) != "registry.json" {
 			return fmt.Errorf("refusing to overwrite %s", path)
 		}
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
 			return err
+		}
+		if target, err := os.Stat(resolved); err != nil || !target.Mode().IsRegular() {
+			return fmt.Errorf("expected regular file at %s", resolved)
 		}
 		path = resolved
 	} else if !os.IsNotExist(err) {

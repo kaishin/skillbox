@@ -30,6 +30,16 @@ const help = `skillbox — local agent skill discovery
   sync [--dry-run]             Reconcile owned links and the discovery skill
   stats                        Count local show requests by skill
 
+Optional library management (does not change pins):
+  install OWNER/REPO@NAME      Download one public GitHub skill with Git
+  adopt PATH                   Link a local skill directory or SKILL.md
+  restore [NAME...]            Recreate missing registered skills
+  update [NAME...]             Refresh registered GitHub skills
+  remove NAME...               Detach registered skills from the library
+  status                       Show registered sources and availability
+
+Add --dry-run after a management command to preview without fetching or writing.
+
 Use --json before list, context, search, or stats for machine-readable output.
 Config: ~/.config/skillbox/   Library: ~/.local/share/skillbox/skills/
 `
@@ -58,8 +68,12 @@ func run(home string, args []string, out, diagnostics io.Writer) error {
 	if asJSON && cmd != "list" && cmd != "context" && cmd != "search" && cmd != "stats" {
 		return errors.New("--json supports list, context, search and stats")
 	}
-	dry := cmd == "sync" && len(args) == 1 && args[0] == "--dry-run"
-	if cmd == "init" || cmd == "pin" || cmd == "unpin" || (cmd == "sync" && !dry) {
+	manage := slices.Contains([]string{"install", "adopt", "restore", "update", "remove", "status"}, cmd)
+	dry := len(args) > 0 && args[0] == "--dry-run"
+	if manage && dry {
+		args = args[1:]
+	}
+	if cmd == "init" || cmd == "pin" || cmd == "unpin" || (!dry && (cmd == "sync" || manage && cmd != "status")) {
 		f, err := lock(home)
 		if err != nil {
 			return err
@@ -69,6 +83,9 @@ func run(home string, args []string, out, diagnostics io.Writer) error {
 	b, err := openBox(home)
 	if err != nil {
 		return err
+	}
+	if manage {
+		return b.manage(home, cmd, args, dry, out)
 	}
 	switch cmd {
 	case "init":
@@ -250,7 +267,7 @@ func run(home string, args []string, out, diagnostics io.Writer) error {
 		fmt.Fprintln(out, "Updated pins.toml. Run skillbox sync to apply.")
 		return nil
 	case "sync":
-		if len(args) > 0 && !dry {
+		if len(args) > 1 || len(args) == 1 && !dry {
 			return errors.New("usage: skillbox sync [--dry-run]")
 		}
 		return b.sync(index, dry, out, diagnostics)
