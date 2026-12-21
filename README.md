@@ -2,7 +2,7 @@
 
 Keep a large local collection of `SKILL.md` files without advertising every skill to every coding agent. Skillbox links a small set of pins and one generated discovery skill into your agents' skill directories. Everything else stays searchable on disk.
 
-Skillbox is a CLI for macOS and Linux. Use your existing dotfile manager, or opt into the built-in installer for public GitHub and local skills. Discovery and pinning stay offline. No server, model, Node.js, or plugin required.
+Skillbox is a CLI for macOS and Linux. Populate the library with your dotfile manager, local symlinks, or [skills.sh](https://skills.sh). Discovery, pinning, and local symlinks work offline without Node.js.
 
 ## Quick start
 
@@ -48,7 +48,7 @@ Each lookup scans the current library. Skillbox follows symlinks, skips hidden s
 
 ## Optional installation
 
-Only `install`, `update`, and `restore` of GitHub skills require Git and network access. Other commands work with your existing library. Installation never adds a pin or runs `sync`.
+Skillbox uses the skills.sh CLI for public GitHub downloads and native symlinks for local providers. For GitHub installs, updates, and restores, put `skills` on `PATH` or install Node.js with `npx` (fallback: `npx --yes skills@1.8.1`). The CLI may also need Git. Dry runs never invoke the installer. Installation never adds a pin or runs `sync`.
 
 ```sh
 skillbox install --dry-run owner/repo@review
@@ -61,10 +61,20 @@ skillbox update review             # omit names for all GitHub sources
 skillbox remove review             # unpin and sync first if pinned
 ```
 
-- **GitHub:** use the exact frontmatter `name` after `@`, not necessarily the folder name. Skillbox shallow-clones a public repository's default branch over HTTPS into temporary staging, selects one `SKILL.md`, and moves its containing directory and resources into the library. It does not install every skill in the repository. Checkout metadata is removed. Symlinks and special files in the selected directory are rejected. Only use sources you trust; Skillbox doesn't audit the instructions or scripts.
+- **GitHub:** use the declared skill name after `@`. Skillbox runs `skills add OWNER/REPO --skill NAME --global --yes --agent universal --copy` in a temporary home. It verifies the skills.sh lock against the requested source and checks the copied skill's name and files before moving it into the library. Symlinks and special files in that copy are rejected. Updates repeat the same targeted install. The temporary lock is discarded; Skillbox never runs `skills update` against your real agent directories. This isolates normal installer writes, not malicious code. Use only trusted sources.
 - **Local:** `adopt` accepts an external skill directory or its `SKILL.md`. It creates a library symlink, or registers an existing matching link. Paths under your home are stored with `~/`. Update the provider separately. A full restore skips unavailable providers; it doesn't download their apps or create dangling links.
 - **Portability:** install and adopt create `~/.config/skillbox/registry.json` on demand. Share this version-1 JSON file alongside the TOML files, review the sources, then run `skillbox restore` on each machine. It records provenance, not immutable revisions. Review local paths before sharing. Neither `sync` nor startup fetches anything.
 - **Safety:** `--dry-run` goes immediately after the command. It previews local decisions without checking the remote. Existing unregistered destinations are never taken over by `install`. Updates and removals require registration; Skillbox refuses to replace linked remote trees or mismatched local symlinks. Previous entries remain in hidden `.previous-*` directories under the library, outside discovery. Removing a local adoption detaches the link, never its provider. Each entry is applied independently; inspect errors before retrying. Don't run other installers against the same library concurrently.
+
+### Clean up unregistered copies
+
+```sh
+skillbox prune --dry-run          # list candidates without prompting
+skillbox prune review             # list one candidate, then ask
+skillbox prune                    # list all candidates, then ask once
+```
+
+`prune` checks the local library against `registry.json`, which must exist. It offers only top-level directories whose name matches the skill name. It skips registered, pinned, and still-exposed skills, hidden backups, symlinks (including linked files), and Git checkouts. A manually copied skill can qualify, so review the paths. Only `y` or `yes` followed by Enter confirms. An empty answer or EOF cancels. Unlike `remove`, this **permanently deletes the listed directories and their contents** without a backup. It does not edit the registry or pins.
 
 ## Portable configuration
 

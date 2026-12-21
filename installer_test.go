@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,6 +36,7 @@ func text(t *testing.T, path string) string {
 }
 
 func TestAdoptRestoreRemove(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // Local providers must work without Node, Git or skills.sh.
 	home := t.TempDir()
 	dir := filepath.Join(home, "some app/Resources/example")
 	put(t, filepath.Join(dir, "SKILL.md"), sample)
@@ -88,64 +88,47 @@ func TestAdoptRestoreRemove(t *testing.T) {
 	}
 }
 
-// Redirect only the clone URL to a disposable real Git repository. This tests
-// the checkout flags and staging paths without downloading or installing anything.
-func fixtureGit(t *testing.T) string {
+// Simulate the external installer at the process boundary. It writes its own
+// global lock and skill tree, including any unexpected files in the fixture.
+func fixtureSkills(t *testing.T) string {
 	t.Helper()
-	git, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("git not installed")
-	}
 	dir := t.TempDir()
-	repo := filepath.Join(dir, "origin")
-	cmd := exec.Command(git, "init", "--quiet", repo)
-	if err := cmd.Run(); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("TEST_REAL_GIT", git)
-	shim := filepath.Join(dir, "git")
+	shim := filepath.Join(dir, "skills")
 	put(t, shim, `#!/bin/sh
 set -eu
-[ "$1" = clone ] && [ "$8" = https://github.com/team/tools.git ] || exit 47
-exec "`+git+`" "$1" "$2" "$3" "$4" "$5" "$6" "$7" "file://`+repo+`" "$9"
+[ "$1" = add ] && [ "$2" = team/tools ] && [ "$3" = --skill ] && [ "$4" = sketch ] || exit 47
+[ "$HOME" -ef . ] && [ -z "${CLAUDE_CONFIG_DIR:-}" ] && [ -z "${XDG_CONFIG_HOME:-}" ] || exit 48
+[ ! -e "$HOME/.agents" ] || exit 49
+/bin/cp -R "${0%/*}/fixture" "$HOME/.agents"
 `)
 	if err := os.Chmod(shim, 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
-	return repo
-}
-
-func publishFixture(t *testing.T, repo, body string) {
-	t.Helper()
-	put(t, filepath.Join(repo, ".agents/skills/nonmatching-folder/SKILL.md"), sample+body)
-	put(t, filepath.Join(repo, ".agents/skills/nonmatching-folder/tools/help.txt"), "resource")
-	put(t, filepath.Join(repo, "another/SKILL.md"), strings.Replace(sample, "sketch", "other", 1))
-	for _, args := range [][]string{{"add", "."}, {"-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"}} {
-		cmd := exec.Command(os.Getenv("TEST_REAL_GIT"), args...)
-		cmd.Dir = repo
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + repo, "GIT_CONFIG_NOSYSTEM=1"}
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v %s", args, err, out)
-		}
-	}
+	t.Setenv("PATH", dir)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(dir, "live"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	root := filepath.Join(dir, "fixture")
+	put(t, filepath.Join(root, ".skill-lock.json"), `{"skills":{"sketch":{"source":"team/tools","sourceType":"github","skillPath":"custom/SKILL.md"}}}`)
+	put(t, filepath.Join(root, "skills/sketch/tools/help.txt"), "resource")
+	put(t, filepath.Join(root, "skills/sketch/SKILL.md"), sample+"v1")
+	return root
 }
 
 func TestGitHubLifecycle(t *testing.T) {
 	home := t.TempDir()
-	repo := fixtureGit(t)
-	publishFixture(t, repo, "v1")
+	fixture := fixtureSkills(t)
+	remote := filepath.Join(fixture, "skills/sketch")
 	cli(t, home, "init")
 	cli(t, home, "install", "team/tools@sketch")
 	file := filepath.Join(home, ".local/share/skillbox/skills/sketch/SKILL.md")
 	if text(t, file) != sample+"v1" || text(t, filepath.Join(filepath.Dir(file), "tools/help.txt")) != "resource" {
 		t.Fatal("incomplete install")
 	}
-	if strings.Contains(cli(t, home, "list"), "other") {
-		t.Fatal("installed sibling skill")
+	if _, err := os.Lstat(filepath.Join(home, ".agents")); !os.IsNotExist(err) {
+		t.Fatal("skills.sh wrote into the agent home")
 	}
 	rejected(t, home, "install", "team/tools@sketch")
-	publishFixture(t, repo, "v2")
+	put(t, filepath.Join(remote, "SKILL.md"), sample+"v2")
 	cli(t, home, "restore")
 	if text(t, file) != sample+"v1" {
 		t.Fatal("restore overwrote installed skill")
@@ -164,10 +147,10 @@ func TestGitHubLifecycle(t *testing.T) {
 	if text(t, file) != sample+"v2" {
 		t.Fatal("restore did not recreate missing skill")
 	}
-	if err := os.Symlink("outside", filepath.Join(repo, ".agents/skills/nonmatching-folder/link")); err != nil {
+	if err := os.Symlink("outside", filepath.Join(remote, "link")); err != nil {
 		t.Fatal(err)
 	}
-	publishFixture(t, repo, "v3")
+	put(t, filepath.Join(remote, "SKILL.md"), sample+"v3")
 	rejected(t, home, "update", "sketch")
 	if text(t, file) != sample+"v2" {
 		t.Fatal("failed update changed installation")
@@ -175,6 +158,31 @@ func TestGitHubLifecycle(t *testing.T) {
 	cli(t, home, "remove", "sketch")
 	if strings.Contains(cli(t, home, "list"), "sketch") {
 		t.Fatal("backup leaked into discovery")
+	}
+}
+
+func TestSkillsOutputMustMatchRequest(t *testing.T) {
+	for name, path := range map[string]string{
+		"different source": ".skill-lock.json",
+		"extra skill":      "skills/other/SKILL.md",
+		"different name":   "skills/sketch/SKILL.md",
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			fixture := fixtureSkills(t)
+			body := strings.Replace(sample, "sketch", "other", 1)
+			if path == ".skill-lock.json" {
+				body = `{"skills":{"sketch":{"source":"different/tools","sourceType":"github"}}}`
+			}
+			put(t, filepath.Join(fixture, path), body)
+			rejected(t, home, "install", "team/tools@sketch")
+			if _, err := os.Lstat(filepath.Join(home, ".config/skillbox/registry.json")); !os.IsNotExist(err) {
+				t.Fatal("registered unexpected output")
+			}
+			if entries, err := os.ReadDir(filepath.Join(home, ".local/share/skillbox/skills")); err != nil || len(entries) != 0 {
+				t.Fatal("left staged content in library", entries, err)
+			}
+		})
 	}
 }
 

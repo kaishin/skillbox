@@ -31,11 +31,12 @@ const help = `skillbox — local agent skill discovery
   stats                        Count local show requests by skill
 
 Optional library management (does not change pins):
-  install OWNER/REPO@NAME      Download one public GitHub skill with Git
+  install OWNER/REPO@NAME      Install one GitHub skill via skills.sh (skills or npx)
   adopt PATH                   Link a local skill directory or SKILL.md
   restore [NAME...]            Recreate missing registered skills
-  update [NAME...]             Refresh registered GitHub skills
+  update [NAME...]             Refresh installed GitHub skills via skills.sh
   remove NAME...               Detach registered skills from the library
+  prune [--dry-run] [NAME...]  List unregistered copies and confirm before deleting
   status                       Show registered sources and availability
 
 Add --dry-run after a management command to preview without fetching or writing.
@@ -70,8 +71,11 @@ func run(home string, args []string, out, diagnostics io.Writer) error {
 	}
 	manage := slices.Contains([]string{"install", "adopt", "restore", "update", "remove", "status"}, cmd)
 	dry := len(args) > 0 && args[0] == "--dry-run"
-	if manage && dry {
+	if (manage || cmd == "prune") && dry {
 		args = args[1:]
+	}
+	if cmd == "prune" {
+		return prune(home, args, dry, os.Stdin, out)
 	}
 	if cmd == "init" || cmd == "pin" || cmd == "unpin" || (!dry && (cmd == "sync" || manage && cmd != "status")) {
 		f, err := lock(home)
