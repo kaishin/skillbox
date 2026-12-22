@@ -1,9 +1,13 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,7 +40,7 @@ func text(t *testing.T, path string) string {
 }
 
 func TestAdoptRestoreRemove(t *testing.T) {
-	t.Setenv("PATH", t.TempDir()) // Local providers must work without Node, Git or skills.sh.
+	t.Setenv("PATH", t.TempDir()) // Local providers must work without other programs.
 	home := t.TempDir()
 	dir := filepath.Join(home, "some app/Resources/example")
 	put(t, filepath.Join(dir, "SKILL.md"), sample)
@@ -88,47 +92,97 @@ func TestAdoptRestoreRemove(t *testing.T) {
 	}
 }
 
-// Simulate the external installer at the process boundary. It writes its own
-// global lock and skill tree, including any unexpected files in the fixture.
-func fixtureSkills(t *testing.T) string {
+const sketchURL = "https://github.com/team/tools/tree/main/custom/sketch"
+
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// remoteRepo serves GitHub archives from memory.
+type remoteRepo struct {
+	files map[string]string
+	links map[string]string
+	urls  []string
+}
+
+func fixtureRepo(t *testing.T) *remoteRepo {
 	t.Helper()
-	dir := t.TempDir()
-	shim := filepath.Join(dir, "skills")
-	put(t, shim, `#!/bin/sh
-set -eu
-[ "$1" = add ] && [ "$2" = team/tools ] && [ "$3" = --skill ] && [ "$4" = sketch ] || exit 47
-[ "$HOME" -ef . ] && [ -z "${CLAUDE_CONFIG_DIR:-}" ] && [ -z "${XDG_CONFIG_HOME:-}" ] || exit 48
-[ ! -e "$HOME/.agents" ] || exit 49
-/bin/cp -R "${0%/*}/fixture" "$HOME/.agents"
-`)
-	if err := os.Chmod(shim, 0700); err != nil {
+	t.Setenv("PATH", t.TempDir()) // GitHub installs must not run other programs.
+	repo := &remoteRepo{links: map[string]string{"elsewhere": "README.md"}, files: map[string]string{
+		"README.md":                    "not part of the skill",
+		"custom/sketch-other/SKILL.md": "sibling with the same prefix",
+		"custom/sketch/SKILL.md":       sample + "v1",
+		"custom/sketch/tools/run.sh":   "resource",
+	}}
+	old := github.Transport
+	t.Cleanup(func() { github.Transport = old })
+	github.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		repo.urls = append(repo.urls, r.URL.String())
+		if r.Header.Get("Authorization") != "" {
+			t.Error("sent credentials")
+		}
+		res := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(repo.archive(t))), Request: r}
+		if !strings.HasPrefix(r.URL.String(), "https://github.com/team/tools/archive/") {
+			res.StatusCode, res.Status = 404, "404 Not Found"
+		}
+		return res, nil
+	})
+	return repo
+}
+
+func (r *remoteRepo) archive(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	w := tar.NewWriter(gz)
+	add := func(h *tar.Header, body string) {
+		h.Size = int64(len(body))
+		if err := w.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(&tar.Header{Typeflag: tar.TypeXGlobalHeader, Name: "pax_global_header", PAXRecords: map[string]string{"comment": "sha"}}, "")
+	add(&tar.Header{Typeflag: tar.TypeDir, Name: "tools-main/", Mode: 0755}, "")
+	for name, body := range r.files {
+		mode := int64(0644)
+		if strings.HasSuffix(name, ".sh") {
+			mode = 0755
+		}
+		add(&tar.Header{Typeflag: tar.TypeReg, Name: "tools-main/" + name, Mode: mode}, body)
+	}
+	for name, target := range r.links {
+		add(&tar.Header{Typeflag: tar.TypeSymlink, Name: "tools-main/" + name, Linkname: target}, "")
+	}
+	if err := errors.Join(w.Close(), gz.Close()); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", dir)
-	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(dir, "live"))
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
-	root := filepath.Join(dir, "fixture")
-	put(t, filepath.Join(root, ".skill-lock.json"), `{"skills":{"sketch":{"source":"team/tools","sourceType":"github","skillPath":"custom/SKILL.md"}}}`)
-	put(t, filepath.Join(root, "skills/sketch/tools/help.txt"), "resource")
-	put(t, filepath.Join(root, "skills/sketch/SKILL.md"), sample+"v1")
-	return root
+	return buf.Bytes()
 }
 
 func TestGitHubLifecycle(t *testing.T) {
 	home := t.TempDir()
-	fixture := fixtureSkills(t)
-	remote := filepath.Join(fixture, "skills/sketch")
+	remote := fixtureRepo(t)
 	cli(t, home, "init")
-	cli(t, home, "install", "team/tools@sketch")
+	cli(t, home, "install", "https://github.com/team/tools/blob/main/custom/sketch/SKILL.md")
 	file := filepath.Join(home, ".local/share/skillbox/skills/sketch/SKILL.md")
-	if text(t, file) != sample+"v1" || text(t, filepath.Join(filepath.Dir(file), "tools/help.txt")) != "resource" {
+	script := filepath.Join(filepath.Dir(file), "tools/run.sh")
+	if text(t, file) != sample+"v1" || text(t, script) != "resource" {
 		t.Fatal("incomplete install")
 	}
-	if _, err := os.Lstat(filepath.Join(home, ".agents")); !os.IsNotExist(err) {
-		t.Fatal("skills.sh wrote into the agent home")
+	if info, err := os.Stat(script); err != nil || info.Mode()&0100 == 0 {
+		t.Fatal("lost executable bit", err)
 	}
-	rejected(t, home, "install", "team/tools@sketch")
-	put(t, filepath.Join(remote, "SKILL.md"), sample+"v2")
+	if entries, err := os.ReadDir(filepath.Dir(file)); err != nil || len(entries) != 2 {
+		t.Fatal("copied files from outside the folder", entries, err)
+	}
+	if data := text(t, filepath.Join(home, ".config/skillbox/registry.json")); !strings.Contains(data, `"spec": "`+sketchURL+`"`) {
+		t.Fatal(data)
+	}
+	rejected(t, home, "install", sketchURL)
+	remote.files["custom/sketch/SKILL.md"] = sample + "v2"
 	cli(t, home, "restore")
 	if text(t, file) != sample+"v1" {
 		t.Fatal("restore overwrote installed skill")
@@ -147,10 +201,13 @@ func TestGitHubLifecycle(t *testing.T) {
 	if text(t, file) != sample+"v2" {
 		t.Fatal("restore did not recreate missing skill")
 	}
-	if err := os.Symlink("outside", filepath.Join(remote, "link")); err != nil {
-		t.Fatal(err)
+	for _, url := range remote.urls {
+		if url != "https://github.com/team/tools/archive/main.tar.gz" {
+			t.Fatal("unexpected request", url)
+		}
 	}
-	put(t, filepath.Join(remote, "SKILL.md"), sample+"v3")
+	remote.links["custom/sketch/link"] = "outside"
+	remote.files["custom/sketch/SKILL.md"] = sample + "v3"
 	rejected(t, home, "update", "sketch")
 	if text(t, file) != sample+"v2" {
 		t.Fatal("failed update changed installation")
@@ -161,28 +218,94 @@ func TestGitHubLifecycle(t *testing.T) {
 	}
 }
 
-func TestSkillsOutputMustMatchRequest(t *testing.T) {
-	for name, path := range map[string]string{
-		"different source": ".skill-lock.json",
-		"extra skill":      "skills/other/SKILL.md",
-		"different name":   "skills/sketch/SKILL.md",
+func TestOlderRegistryEntries(t *testing.T) {
+	home := t.TempDir()
+	remote := fixtureRepo(t)
+	reg := filepath.Join(home, ".config/skillbox/registry.json")
+	put(t, reg, `{"version":1,"skills":{"sketch":{"sourceType":"github","spec":"team/tools@sketch","skillPath":"custom/sketch/SKILL.md"}}}`)
+	cli(t, home, "restore")
+	if text(t, filepath.Join(home, ".local/share/skillbox/skills/sketch/SKILL.md")) != sample+"v1" {
+		t.Fatal("not restored")
+	}
+	if len(remote.urls) != 1 || remote.urls[0] != "https://github.com/team/tools/archive/HEAD.tar.gz" {
+		t.Fatal(remote.urls)
+	}
+	for _, field := range []string{"", `,"skillPath":"../SKILL.md"`, `,"skillPath":"custom/sketch"`} {
+		put(t, reg, `{"version":1,"skills":{"sketch":{"sourceType":"github","spec":"team/tools@sketch"`+field+`}}}`)
+		rejected(t, home, "update", "sketch")
+		rejected(t, home, "update", "--dry-run", "sketch")
+		cli(t, home, "status")
+	}
+	if len(remote.urls) != 1 {
+		t.Fatal("fetched without a valid folder", remote.urls)
+	}
+	cli(t, home, "remove", "sketch")
+}
+
+func TestUnsafeDownloadsLeaveNoTrace(t *testing.T) {
+	for name, change := range map[string]func(*remoteRepo){
+		"missing folder":  func(r *remoteRepo) { r.files = map[string]string{"README.md": ""} },
+		"missing skill":   func(r *remoteRepo) { delete(r.files, "custom/sketch/SKILL.md") },
+		"unsafe name":     func(r *remoteRepo) { r.files["custom/sketch/SKILL.md"] = strings.Replace(sample, "sketch", "../x", 1) },
+		"path traversal":  func(r *remoteRepo) { r.files["custom/sketch/../../../escape"] = "" },
+		"symlink":         func(r *remoteRepo) { r.links["custom/sketch/link"] = "/etc" },
+		"symlinked skill": func(r *remoteRepo) { r.files = nil; r.links["custom/sketch"] = "other" },
+		"nested checkout": func(r *remoteRepo) { r.files["custom/sketch/.git/config"] = "" },
+		"too large":       func(r *remoteRepo) { r.files["custom/sketch/big"] = strings.Repeat("x", maxSkillBytes) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			home := t.TempDir()
-			fixture := fixtureSkills(t)
-			body := strings.Replace(sample, "sketch", "other", 1)
-			if path == ".skill-lock.json" {
-				body = `{"skills":{"sketch":{"source":"different/tools","sourceType":"github"}}}`
-			}
-			put(t, filepath.Join(fixture, path), body)
-			rejected(t, home, "install", "team/tools@sketch")
+			change(fixtureRepo(t))
+			rejected(t, home, "install", sketchURL)
 			if _, err := os.Lstat(filepath.Join(home, ".config/skillbox/registry.json")); !os.IsNotExist(err) {
-				t.Fatal("registered unexpected output")
+				t.Fatal("registered rejected download")
 			}
 			if entries, err := os.ReadDir(filepath.Join(home, ".local/share/skillbox/skills")); err != nil || len(entries) != 0 {
 				t.Fatal("left staged content in library", entries, err)
 			}
 		})
+	}
+}
+
+func TestParseURL(t *testing.T) {
+	for raw, want := range map[string]location{
+		"https://github.com/a/b":                                 {"a/b", "HEAD", ""},
+		"https://github.com/a/b/":                                {"a/b", "HEAD", ""},
+		"https://github.com/a/b/tree/main":                       {"a/b", "main", ""},
+		"https://github.com/a/b/blob/main/SKILL.md?plain=1#L3":   {"a/b", "main", ""},
+		"https://github.com/a/b/tree/feat%2Fx/my%20skills/.x/y/": {"a/b", "feat/x", "my skills/.x/y"},
+		"https://github.com/a/b/tree/pkg@1.2.0/s":                {"a/b", "pkg@1.2.0", "s"},
+	} {
+		got, err := parseURL(raw)
+		if err != nil || got != want {
+			t.Errorf("%s: %+v, %v", raw, got, err)
+		}
+		if again, err := parseURL(got.String()); err != nil || again != got {
+			t.Errorf("%s does not round-trip: %+v, %v", got, again, err)
+		}
+	}
+	for _, raw := range []string{
+		"http://github.com/a/b", "https://skills.sh/a/b/c", "https://github.com.evil.test/a/b", "https://user@github.com/a/b",
+		"https://github.com/a", "https://github.com/a/..", "https://github.com/a/b/tree", "https://github.com/a/b/issues/1",
+		"https://github.com/a/b/blob/main/README.md", "https://github.com/a/b/tree/main/../x", "https://github.com/a/b/tree/main/%2e%2e/x",
+		"https://github.com/a/b/tree/main/x%2Fy", "https://github.com/a/b/tree/..%2Fx/y", "https://github.com/a/b/tree/main//x",
+	} {
+		if got, err := parseURL(raw); err == nil {
+			t.Errorf("accepted %s as %+v", raw, got)
+		}
+	}
+}
+
+func TestRedirectsStayOnGitHub(t *testing.T) {
+	fixtureRepo(t)
+	asked := 0
+	github.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		asked++
+		return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"https://example.test/x"}}, Body: http.NoBody, Request: r}, nil
+	})
+	rejected(t, t.TempDir(), "install", sketchURL)
+	if asked != 1 {
+		t.Fatal("followed redirect to another host")
 	}
 }
 
@@ -211,17 +334,18 @@ func TestRegistryWriteFailureRestoresLibrary(t *testing.T) {
 
 func TestInstallerGuards(t *testing.T) {
 	home := t.TempDir()
-	for _, spec := range []string{"--help", "owner/../@x", "owner/repo@../x", "team/tools@skillbox", "-c/a@x", "team/tools@synced", "a/b@x@y"} {
+	fixtureRepo(t)
+	for _, spec := range []string{"--help", "team/tools", "team/tools@sketch", "https://skills.sh/team/tools/sketch"} {
 		rejected(t, home, "install", "--dry-run", spec)
 	}
-	cli(t, home, "install", "--dry-run", "team/tools@sketch")
+	cli(t, home, "install", "--dry-run", sketchURL)
 	if e, err := os.ReadDir(home); err != nil || len(e) > 0 {
 		t.Fatal("dry run wrote state", e, err)
 	}
 	cli(t, home, "init")
 	root := filepath.Join(home, ".local/share/skillbox/skills/sketch")
 	put(t, filepath.Join(root, "SKILL.md"), sample)
-	rejected(t, home, "install", "team/tools@sketch")
+	rejected(t, home, "install", sketchURL)
 	rejected(t, home, "remove", "sketch")
 	rejected(t, home, "adopt", root)
 	reg := filepath.Join(home, ".config/skillbox/registry.json")

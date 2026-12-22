@@ -31,10 +31,10 @@ const help = `skillbox — local agent skill discovery
   stats                        Count local show requests by skill
 
 Optional library management (does not change pins):
-  install OWNER/REPO@NAME      Install one GitHub skill via skills.sh (skills or npx)
+  install URL                  Install a skill from its public GitHub folder or SKILL.md
   adopt PATH                   Link a local skill directory or SKILL.md
   restore [NAME...]            Recreate missing registered skills
-  update [NAME...]             Refresh installed GitHub skills via skills.sh
+  update [NAME...]             Download installed GitHub skills again
   remove NAME...               Detach registered skills from the library
   prune [--dry-run] [NAME...]  List unregistered copies and confirm before deleting
   status                       Show registered sources and availability

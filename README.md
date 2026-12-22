@@ -2,7 +2,7 @@
 
 Keep a large local collection of `SKILL.md` files without advertising every skill to every coding agent. Skillbox links a small set of pins and one generated discovery skill into your agents' skill directories. Everything else stays searchable on disk.
 
-Skillbox is a CLI for macOS and Linux. Populate the library with your dotfile manager, local symlinks, or [skills.sh](https://skills.sh). Discovery, pinning, and local symlinks work offline without Node.js.
+Skillbox is a CLI for macOS and Linux. Populate the library with your dotfile manager, local symlinks, or public GitHub URLs. Discovery, pinning, and local symlinks work offline.
 
 ## Quick start
 
@@ -48,11 +48,11 @@ Each lookup scans the current library. Skillbox follows symlinks, skips hidden s
 
 ## Optional installation
 
-Skillbox uses the skills.sh CLI for public GitHub downloads and native symlinks for local providers. For GitHub installs, updates, and restores, put `skills` on `PATH` or install Node.js with `npx` (fallback: `npx --yes skills@1.8.1`). The CLI may also need Git. Dry runs never invoke the installer. Installation never adds a pin or runs `sync`.
+Skillbox downloads skills directly from public GitHub folder or file URLs and uses native symlinks for local providers. It needs no Git, Node.js, GitHub account or other installer. Dry runs never access the network. Installation never adds a pin or runs `sync`.
 
 ```sh
-skillbox install --dry-run owner/repo@review
-skillbox install owner/repo@review
+skillbox install --dry-run https://github.com/owner/repo/tree/main/skills/review
+skillbox install https://github.com/owner/repo/tree/main/skills/review
 skillbox adopt ~/tools/my-app/skills/export
 skillbox status
 skillbox restore --dry-run
@@ -61,10 +61,11 @@ skillbox update review             # omit names for all GitHub sources
 skillbox remove review             # unpin and sync first if pinned
 ```
 
-- **GitHub:** use the declared skill name after `@`. Skillbox runs `skills add OWNER/REPO --skill NAME --global --yes --agent universal --copy` in a temporary home. It verifies the skills.sh lock against the requested source and checks the copied skill's name and files before moving it into the library. Symlinks and special files in that copy are rejected. Updates repeat the same targeted install. The temporary lock is discarded; Skillbox never runs `skills update` against your real agent directories. This isolates normal installer writes, not malicious code. Use only trusted sources.
+- **GitHub:** copy the address of the skill's folder (`.../tree/REF/path`) or its `SKILL.md` (`.../blob/REF/path/SKILL.md`). A plain repository URL means a skill at the root of the default branch. Write a slash in a branch name as `%2F`. Skillbox downloads GitHub's archive of that repository over HTTPS and keeps only that folder, up to 64 MiB. It takes the name from `SKILL.md` and rejects symlinks and special files. Updates download the same URL again, so a branch URL follows the branch and a full commit SHA stays fixed. This does not detect malicious instructions or scripts. Read a skill before you install it, and use only trusted sources.
+- **Older registry entries:** `OWNER/REPO@NAME` is no longer accepted by `install`. Registered entries in that form still work if they have a `skillPath`: Skillbox downloads that folder from the default branch. Without one, `update` and `restore` stop with an error; remove the entry and install its URL.
 - **Local:** `adopt` accepts an external skill directory or its `SKILL.md`. It creates a library symlink, or registers an existing matching link. Paths under your home are stored with `~/`. Update the provider separately. A full restore skips unavailable providers; it doesn't download their apps or create dangling links.
 - **Portability:** install and adopt create `~/.config/skillbox/registry.json` on demand. Share this version-1 JSON file alongside the TOML files, review the sources, then run `skillbox restore` on each machine. It records provenance, not immutable revisions. Review local paths before sharing. Neither `sync` nor startup fetches anything.
-- **Safety:** `--dry-run` goes immediately after the command. It previews local decisions without checking the remote. Existing unregistered destinations are never taken over by `install`. Updates and removals require registration; Skillbox refuses to replace linked remote trees or mismatched local symlinks. Previous entries remain in hidden `.previous-*` directories under the library, outside discovery. Removing a local adoption detaches the link, never its provider. Each entry is applied independently; inspect errors before retrying. Don't run other installers against the same library concurrently.
+- **Safety:** `--dry-run` goes immediately after the command. It previews local decisions without checking the remote. For `install`, the name and any conflict are known only after the download. Existing unregistered destinations are never taken over by `install`. Updates and removals require registration; Skillbox refuses to replace linked remote trees or mismatched local symlinks. Previous entries remain in hidden `.previous-*` directories under the library, outside discovery. Removing a local adoption detaches the link, never its provider. Each entry is applied independently; inspect errors before retrying. Don't run other installers against the same library concurrently.
 
 ### Clean up unregistered copies
 

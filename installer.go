@@ -72,9 +72,18 @@ func (r registry) entry(name string) (source, error) {
 	}
 	switch src.SourceType {
 	case "github":
-		repo, id, err := parseSpec(src.Spec)
-		if err != nil {
-			return src, err
+		var repo, id string
+		if strings.HasPrefix(src.Spec, "https://") {
+			loc, err := parseURL(src.Spec)
+			if err != nil {
+				return src, err
+			}
+			repo, id = loc.Repo, name
+		} else {
+			var err error
+			if repo, id, err = parseSpec(src.Spec); err != nil {
+				return src, err
+			}
 		}
 		if id != name || src.Package != "" && src.Package != repo || src.Skill != "" && src.Skill != id {
 			return src, fmt.Errorf("inconsistent source for %q", name)
@@ -136,6 +145,7 @@ type manager struct {
 	registry   registry
 	out        io.Writer
 	dry        bool
+	fetched    string // Staged download for install, which learns the name from it.
 }
 
 func (b *box) manage(home, cmd string, args []string, dry bool, out io.Writer) error {
@@ -147,7 +157,7 @@ func (b *box) manage(home, cmd string, args []string, dry bool, out io.Writer) e
 	if err != nil {
 		return err
 	}
-	m := manager{b, home, file, r, out, dry}
+	m := manager{box: b, home: home, file: file, registry: r, out: out, dry: dry}
 	if cmd == "install" || cmd == "adopt" {
 		if len(args) != 1 {
 			return fmt.Errorf("%s requires one source", cmd)
@@ -155,12 +165,32 @@ func (b *box) manage(home, cmd string, args []string, dry bool, out io.Writer) e
 		var name string
 		var src source
 		if cmd == "install" {
-			repo, id, err := parseSpec(args[0])
+			loc, err := parseURL(args[0])
 			if err != nil {
 				return err
 			}
-			name = id
-			src = source{Spec: args[0], SourceType: "github", Package: repo, Skill: id}
+			if dry {
+				fmt.Fprintf(out, "would install %s (name and conflicts are checked after download)\n", loc)
+				return nil
+			}
+			if err := os.MkdirAll(b.Library, 0700); err != nil {
+				return err
+			}
+			stage, err := os.MkdirTemp(b.Library, ".skillbox-*")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(stage)
+			if m.fetched, err = download(stage, loc); err != nil {
+				return err
+			}
+			if name, err = catalog.Name(filepath.Join(m.fetched, "SKILL.md")); err != nil {
+				return fmt.Errorf("%s: %w", loc, err)
+			}
+			if !safeID(name) {
+				return fmt.Errorf("unsupported skill name %q", name)
+			}
+			src = source{Spec: loc.String(), SourceType: "github", Package: loc.Repo, Skill: name}
 		} else {
 			src, name, err = localSource(home, args[0])
 			if err != nil {
@@ -329,6 +359,11 @@ func (m *manager) apply(cmd, name string, src source, all bool) error {
 			}
 		}
 	}
+	if !local && cmd != "remove" {
+		if _, err := src.location(); err != nil {
+			return err
+		}
+	}
 	if m.dry {
 		fmt.Fprintf(m.out, "would %s %s (%s)\n", cmd, name, src.Spec)
 		return nil
@@ -369,7 +404,13 @@ func (m *manager) commit(cmd, name string, src source, before os.FileInfo, sameL
 		if src.SourceType == "local" {
 			err = os.Symlink(src.localPath(m.home), next)
 		} else {
-			next, err = download(stage, src)
+			next = m.fetched
+			if next == "" {
+				var loc location
+				if loc, err = src.location(); err == nil {
+					next, err = download(stage, loc)
+				}
+			}
 			if err == nil {
 				err = checkTree(next, name)
 			}
